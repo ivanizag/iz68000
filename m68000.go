@@ -4,7 +4,7 @@ package iz68000
 // pointer and the program counter from the vector table.
 func NewM68000(m Memory) *State {
 	var s State
-	s.mem = m
+	s.SetMemory(m)
 	s.opcodes = opcodes68000
 	return &s
 }

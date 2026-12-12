@@ -18,6 +18,7 @@ func buildOpMOVEMToMemory(size int) opFunc {
 	return func(s *State, ir uint16, op *opcode) {
 		mask := s.fetchWord()
 		mode, reg := eaMode(ir), eaReg(ir)
+		s.fault.prefetchedEarly = true // See faultPC
 
 		if mode == modeIndirectPredecrement {
 			// The registers go from A7 down to D0, decrementing before each
@@ -53,11 +54,14 @@ func buildOpMOVEMToRegister(size int) opFunc {
 	return func(s *State, ir uint16, op *opcode) {
 		mask := s.fetchWord()
 		mode, reg := eaMode(ir), eaReg(ir)
+		s.fault.prefetchedEarly = true // See faultPC
 
 		address := s.reg.getA(reg)
+		program := false
 		if mode != modeIndirectPostincrement {
 			operand := s.resolveOperand(mode, reg, size)
 			address = operand.address
+			program = operand.isProgramRelative()
 		}
 
 		for i := 0; i < regCount; i++ {
@@ -66,7 +70,13 @@ func buildOpMOVEMToRegister(size int) opFunc {
 			}
 			// The words are sign extended, the registers are always fully
 			// written even on the word variant
-			s.reg.setRegister(i, signExtend(s.peekSized(address, size), size))
+			var value uint32
+			if program {
+				value = s.peekProgram(address, size)
+			} else {
+				value = s.peekSized(address, size)
+			}
+			s.reg.setRegister(i, signExtend(value, size))
 			address += uint32(size)
 			s.extraCycles += 2 * size
 		}
@@ -293,6 +303,7 @@ func (s *State) bcdOperands(ir uint16) (uint32, uint32, operand) {
 
 	// The predecrement variant, the source is resolved first
 	s.extraCycles += 12
+	s.fault.prefetchedEarly = true // See faultPC
 	srcOperand := s.resolveOperand(modeIndirectPredecrement, eaReg(ir), sizeByte)
 	src := s.readOperand(&srcOperand, sizeByte)
 	dstOperand := s.resolveOperand(modeIndirectPredecrement, opReg(ir), sizeByte)
@@ -390,6 +401,7 @@ func buildOpExtended(add bool, size int) opFunc {
 		if ir&0x0008 != 0 {
 			// The predecrement variants pay for four extra bus cycles
 			s.extraCycles += pick(size == sizeLong, 22, 14)
+			s.fault.prefetchedEarly = true // See faultPC
 		}
 
 		var src, dst uint32
@@ -438,6 +450,7 @@ func buildOpExtended(add bool, size int) opFunc {
 
 func buildOpCMPM(size int) opFunc {
 	return func(s *State, ir uint16, op *opcode) {
+		s.fault.prefetchedEarly = true // See faultPC
 		srcOperand := s.resolveOperand(modeIndirectPostincrement, eaReg(ir), size)
 		src := s.readOperand(&srcOperand, size)
 

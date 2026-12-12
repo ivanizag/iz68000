@@ -560,10 +560,12 @@ func buildOpBranch(condition int) opFunc {
 	}
 }
 
+// opBSR pushes before the prefetch from the target, whose failure stacks the
+// target itself
 func opBSR(s *State, ir uint16, op *opcode) {
 	target := s.fetchDisplacement(ir)
 	s.push(s.reg.getPC(), sizeLong)
-	s.jump(target)
+	s.jumpStackingTarget(target)
 }
 
 // buildOpDBcc decrements the counter and branches while the condition is
@@ -588,10 +590,11 @@ func buildOpDBcc(condition int) opFunc {
 		}
 
 		// The counter is written back only once the target is known to be
-		// good, an address error there leaves it untouched
-		s.checkJumpTarget(base + displacement)
+		// good, an address error there leaves it untouched. A failure
+		// stacks the end of the instruction.
+		s.checkJumpTarget(base+displacement, s.reg.getPC(), true)
 		s.reg.setDSized(reg, sizeWord, counter)
-		s.jump(base + displacement)
+		s.reg.setPC(base + displacement)
 	}
 }
 
@@ -619,14 +622,12 @@ func opJSR(s *State, ir uint16, op *opcode) {
 	// after the extension words. An odd target is detected before pushing, it
 	// must leave the stack pointer where it was.
 	dst := s.resolveOperand(eaMode(ir), eaReg(ir), sizeLong)
-	if dst.address&1 != 0 {
-		// Detected before pushing, so the instruction is aborted rather than
-		// completed like on the other jumps
-		s.reg.setPC(dst.address)
-		s.raiseAddressError(dst.address, false)
-	}
+
+	// The prefetch from the target comes before pushing, its failure
+	// leaves the stack as it was and stacks the return address
+	s.checkJumpTarget(dst.address, s.reg.getPC(), false)
 	s.push(s.reg.getPC(), sizeLong)
-	s.jump(dst.address)
+	s.reg.setPC(dst.address)
 }
 
 func opRTS(s *State, ir uint16, op *opcode) {
@@ -659,6 +660,7 @@ func opUNLK(s *State, ir uint16, op *opcode) {
 	// address register leaves the stack untouched for the exception frame
 	reg := eaReg(ir)
 	address := s.reg.getA(reg)
+	s.fault.prefetchedEarly = true // See faultPC
 	value := s.peekLong(address)
 	s.reg.setSP(address + sizeLong)
 	s.reg.setA(reg, value)
@@ -680,7 +682,7 @@ func opNOP(s *State, ir uint16, op *opcode) {
 func opRESET(s *State, ir uint16, op *opcode) {
 	s.requireSupervisor()
 	// The external devices are reset, the processor state is not affected
-	if line, ok := s.mem.(ResetLine); ok {
+	if line, ok := s.memory.(ResetLine); ok {
 		line.ResetDevices()
 	}
 }

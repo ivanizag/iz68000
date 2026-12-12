@@ -19,6 +19,61 @@ type Memory interface {
 }
 
 /*
+FunctionCode is what the processor puts on its FC0 to FC2 lines with every bus
+cycle: whether it is in supervisor mode, and whether it is reading the program
+or anything else. A board with a memory management unit tells the two modes
+apart with it.
+
+The instruction stream, the extension words and the operands addressed relative
+to the PC are read from the program space; everything else, the stack, the
+exception frames and the vector table included, is data. The two reset vectors
+are read from the supervisor program space.
+*/
+type FunctionCode uint8
+
+const (
+	FunctionCodeUserData          FunctionCode = 1
+	FunctionCodeUserProgram       FunctionCode = 2
+	FunctionCodeSupervisorData    FunctionCode = 5
+	FunctionCodeSupervisorProgram FunctionCode = 6
+)
+
+// IsSupervisor tells if the access was made in supervisor mode
+func (fc FunctionCode) IsSupervisor() bool {
+	return fc&functionCodeSupervisor != 0
+}
+
+// IsProgram tells if the access was to the program space
+func (fc FunctionCode) IsProgram() bool {
+	return fc&functionCodeProgram != 0
+}
+
+/*
+Bus can be implemented by a Memory to see the function code of every access
+and to fail one with a bus error, as the memory management unit of the Lisa
+does with the segments that are not mapped, a write to a read only one or an
+access past the limit of a stack.
+
+When the Memory implements it, every access of the processor goes through
+ReadBus and WriteBus, and Peek, PeekCode and Poke are left for the
+disassembler and for the tools that look at the memory from outside. An access
+that answers false is not carried out: the instruction is aborted and the bus
+error exception is taken, with the address and the function code of the access
+on its frame. A bus error while the processor is stacking the frame of an
+earlier bus or address error halts it, see IsHalted().
+
+A word is accessed as two bytes, the high one first, and a long as two words.
+The address on the frame is the one of the byte that failed: that of the word
+when the word fails on its first byte, as it always does with pages aligned
+to an even address. The first byte of a word that fails on its second one has
+already been accessed.
+*/
+type Bus interface {
+	ReadBus(fc FunctionCode, address uint32) (value uint8, ok bool)
+	WriteBus(fc FunctionCode, address uint32, value uint8) (ok bool)
+}
+
+/*
 ResetLine can be implemented by a Memory to be told when the RESET instruction
 asserts the reset line of the board. The 68000 asserts the line for 124 clocks
 and carries on with the next instruction: the processor itself is not reset,

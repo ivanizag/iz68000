@@ -54,17 +54,50 @@ The remaining opcode words are the encodings that are illegal on the 68000.
 
 The cycle counts are verified against the test suite. 
 
+The trace exception is implemented, and so are the bus errors, for a machine
+with a memory management unit like the Apple Lisa: see below.
+
+## Bus errors and function codes
+
+A memory that also implements `Bus` sees every access of the processor with
+its function code, and can refuse it:
+
+```go
+type Bus interface {
+	ReadBus(fc FunctionCode, address uint32) (value uint8, ok bool)
+	WriteBus(fc FunctionCode, address uint32, value uint8) (ok bool)
+}
+```
+
+The function code tells the supervisor from the user mode, and the program
+(the instruction stream and the operands relative to the PC) from the data,
+which is everything else: the stack, the exception frames and the vector
+table included. The reset vectors are read from the supervisor program space.
+
+An access that answers false aborts the instruction and takes the bus error
+exception, with the address, the function code, the read or write bit and the
+instruction register on its frame, and the program counter that the
+processor would have stacked. Those are what an operating system needs to
+grow a stack or to bring in a segment and restart. A jump to an address that
+can't be read fails as part of the jump, as the processor prefetches from the
+target. A bus error while stacking the frame of an earlier bus or address
+error is a double bus fault: the processor halts, see `IsHalted()`, until it
+is reset.
+
+A memory that does not implement `Bus` is accessed as before, with nothing
+added to the time of an access.
+
 ## Test suite resuls
 
 Against the whole test suite, with the cycle counts checked, 311278 of 315000
-scenarios pass. The 3722 that do not are all documented on
-`harteSuite_test.go`:
+scenarios pass. Every word of the group 0 exception frames is compared, and
+the function code of every access against the bus cycles of the test. The
+3722 that do not pass are all documented on `harteSuite_test.go`:
 
 - The V flag of ABCD, SBCD and NBCD, that the manual leaves undefined.
 - MOVE.L, ADDX.L, SUBX.L and CMPM.L aborted by an address error on their
   second operand, where which half of the long was transferred first decides
   what has already been committed.
-- Three of the seven words of the group 0 exception frame.
 - The cycles of the CHK trap and of the bit operations on the high half of a
   data register, where the times are bimodal and the condition that picks
   between them is not always reproduced.
@@ -74,10 +107,11 @@ stops part way through, after a number of cycles that depends on the
 instruction and the addressing mode, so only a fixed approximation is charged.
 Every instruction that completes is cycle exact.
 
-Both that and the exception frame details are the prefetch queue and the bus
-cycles of the real processor showing through, out of reach of an emulator with
-instruction level timing. The tests of STOP are skipped, its final states
-can't be reached by executing a single instruction.
+That is the bus cycles of the real processor showing through, out of reach of
+an emulator with instruction level timing. The tests of STOP are skipped, its
+final states can't be reached by executing a single instruction. The tests end
+with the instruction, so they don't show the trace exception: it is tested on
+its own, as are the bus errors, that the suite has none of.
 
 ## Example machine
 

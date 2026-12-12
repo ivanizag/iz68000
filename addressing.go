@@ -151,9 +151,22 @@ func (s *State) readOperand(o *operand, size int) uint32 {
 		// long takes two cycles and is written back only after both.
 		s.commitAddressRegister(o)
 	}
-	value := s.peekSized(o.address, size)
+	s.fault.noteAccess(o, size, 0)
+	var value uint32
+	if s.bus != nil && o.isProgramRelative() {
+		value = s.peekProgram(o.address, size)
+	} else {
+		value = s.peekSized(o.address, size)
+	}
 	s.commitAddressRegister(o)
 	return value
+}
+
+// isProgramRelative tells if the operand is addressed relative to the PC,
+// and so read from the program space
+func (o *operand) isProgramRelative() bool {
+	return o.mode == modeExtended &&
+		(o.reg == modeExtPCDisplacement || o.reg == modeExtPCIndexed)
 }
 
 func (s *State) writeOperand(o *operand, size int, value uint32) {
@@ -164,6 +177,7 @@ func (s *State) writeOperand(o *operand, size int, value uint32) {
 		// Address registers are never written partially
 		s.reg.setA(o.reg, signExtend(value, size))
 	default:
+		s.fault.noteAccess(o, size, accessWrite)
 		s.pokeSized(o.address, size, value)
 		s.commitAddressRegister(o)
 	}
@@ -386,8 +400,8 @@ func (s *State) indexString(base string, pc *uint32) string {
 // peekCodeWord reads a word of the instruction stream without side effects,
 // used only by the disassembler
 func (s *State) peekCodeWord(address uint32) uint16 {
-	return uint16(s.mem.PeekCode(address&addressMask))<<8 |
-		uint16(s.mem.PeekCode((address+1)&addressMask))
+	return uint16(s.memory.PeekCode(address&addressMask))<<8 |
+		uint16(s.memory.PeekCode((address+1)&addressMask))
 }
 
 func (s *State) nextWord(pc *uint32) uint16 {

@@ -190,18 +190,22 @@ func (s *State) exceptionPC(e exceptionSignal) uint32 {
 }
 
 /*
-takeException processes an exception, and what happens when stacking its frame
-or reading its vector fails with a bus error. While processing a bus or an
+takeException processes an exception, and what happens when stacking its frame,
+reading its vector or fetching from the handler fails: a bus error, or an
+address error for a vector with an odd address. While processing a bus or an
 address error, that is a double bus fault and the processor halts. While
-processing any other, the bus error is taken instead, marked as not happening
+processing any other, the new error is taken instead, marked as not happening
 on an instruction.
 
-Without a Bus nothing can fail there, and the exceptions are frequent enough,
-with the traps of the Macintosh, to skip watching for it.
+Without a Bus only the odd vector can fail there, and the exceptions are
+frequent enough, with the traps of the Macintosh, to skip watching for the
+rest.
 */
 func (s *State) takeException(e exceptionSignal) {
 	if s.bus == nil {
-		s.processException(e)
+		if f, failed := s.processException(e); failed {
+			s.exceptionFailed(e, f)
+		}
 		return
 	}
 	s.takeExceptionOnBus(e)
@@ -217,15 +221,22 @@ func (s *State) takeExceptionOnBus(e exceptionSignal) {
 		if !ok {
 			panic(r)
 		}
-		if e.isGroup0() {
-			s.halt()
-			return
-		}
-		f.notInstruction = true
-		s.cycles += uint64(exceptionCycles(f.vector))
-		s.takeExceptionOnBus(f)
+		s.exceptionFailed(e, f)
 	}()
-	s.processException(e)
+	if f, failed := s.processException(e); failed {
+		s.exceptionFailed(e, f)
+	}
+}
+
+// exceptionFailed handles the error f while processing the exception e
+func (s *State) exceptionFailed(e exceptionSignal, f exceptionSignal) {
+	if e.isGroup0() {
+		s.halt()
+		return
+	}
+	f.notInstruction = true
+	s.cycles += uint64(exceptionCycles(f.vector))
+	s.takeException(f)
 }
 
 // halt stops the processor after a double bus fault. Only a reset gets it
@@ -240,9 +251,13 @@ func (s *State) halt() {
 	s.program = false
 }
 
-// processException saves the state on the supervisor stack and jumps to the
-// handler on the vector table
-func (s *State) processException(e exceptionSignal) {
+/*
+processException saves the state on the supervisor stack and jumps to the
+handler on the vector table. The processor fetches the first word of the
+handler as part of the exception: a vector with an odd address fails with an
+address error, returned for takeException to handle.
+*/
+func (s *State) processException(e exceptionSignal) (exceptionSignal, bool) {
 	s.program = false
 	if s.trace {
 		fmt.Printf("Exception %d at PC $%06x\n", e.vector, s.reg.getPC())
@@ -272,7 +287,18 @@ func (s *State) processException(e exceptionSignal) {
 	}
 
 	s.reg.setSP(sp)
-	s.reg.setPC(s.peekLong(uint32(e.vector) * 4))
+	handler := s.peekLong(uint32(e.vector) * 4)
+	if handler&1 != 0 {
+		return exceptionSignal{
+			vector:  vectorAddressError,
+			address: handler,
+			ir:      s.frameIR(),
+			fc:      FunctionCodeSupervisorProgram,
+			pc:      handler,
+		}, true
+	}
+	s.reg.setPC(handler)
+	return exceptionSignal{}, false
 }
 
 // SetIRQ sets the level of the interrupt request lines, from 0 for no

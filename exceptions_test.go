@@ -91,7 +91,7 @@ func TestTraceOfATrap(t *testing.T) {
 // An instruction that could not be executed is not traced
 func TestNoTraceOfAnIllegalInstruction(t *testing.T) {
 	s, _ := buildBusCPU([]uint16{
-		0x4afc, // ILLEGAL
+		0x4e7b, // MOVEC, nothing on the 68000
 	})
 	s.reg.setSR(0xa700)
 
@@ -145,5 +145,21 @@ func TestTraceOfStop(t *testing.T) {
 	runSteps(s, 2)
 	if s.reg.getPC() != handlerTrace+2 {
 		t.Errorf("The PC is $%06x, the trace should take the processor out of STOP", s.reg.getPC())
+	}
+}
+
+// An exception raised by the fetch of the opcode is charged from the start of
+// that instruction, not of the one before
+func TestIllegalInstructionCycles(t *testing.T) {
+	s, m := buildTestCPU([]uint16{
+		0x4e71, // NOP
+		0x4e7b, // MOVEC, nothing on the 68000
+	})
+	setLong(m, vectorIllegalInstruction*4, 0x3000)
+
+	start := s.GetCycles()
+	runSteps(s, 2)
+	if got := s.GetCycles() - start; got != 4+34 {
+		t.Errorf("NOP and MOVEC took %v cycles, they should take %v", got, 4+34)
 	}
 }

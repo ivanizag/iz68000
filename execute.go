@@ -120,6 +120,10 @@ func (s *State) ExecuteInstruction() {
 		traceLine = fmt.Sprintf("%-40s", line)
 	}
 
+	// The base time is counted before the fetch, so that an instruction
+	// aborted by an exception, the fetch included, can be charged for only
+	// part of it
+	s.instructionStartCycles = s.cycles
 	s.instructionPC = s.reg.getPC()
 	s.ir = s.fetchWord()
 	op := &s.opcodes[s.ir]
@@ -132,9 +136,6 @@ func (s *State) ExecuteInstruction() {
 		s.raiseException(vectorIllegalInstruction)
 	}
 
-	// The base time is counted before executing, so that an instruction
-	// aborted by an exception can be charged for only part of it
-	s.instructionStartCycles = s.cycles
 	s.cycles += uint64(op.cycles)
 	op.action(s, s.ir, op)
 	s.cycles += uint64(s.extraCycles)
@@ -210,7 +211,13 @@ func (s *State) Reset() {
 	}()
 	s.program = true
 	s.reg.setSP(s.peekLong(vectorResetSSP * 4))
-	s.reg.setPC(s.peekLong(vectorResetPC * 4))
+	pc := s.peekLong(vectorResetPC * 4)
+	if pc&1 != 0 {
+		// The prefetch that ends the reset fails on an odd address
+		s.halt()
+		return
+	}
+	s.reg.setPC(pc)
 }
 
 // IsHalted tells if the processor stopped on a double bus fault: a bus error

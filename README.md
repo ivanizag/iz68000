@@ -82,7 +82,10 @@ grow a stack or to bring in a segment and restart. A jump to an address that
 can't be read fails as part of the jump, as the processor prefetches from the
 target. A bus error while stacking the frame of an earlier bus or address
 error is a double bus fault: the processor halts, see `IsHalted()`, until it
-is reset.
+is reset. So is a vector with an odd address for one of them, as the
+processor fetches from the handler as part of the exception; for any other
+exception it is an address error. The Lisa Office System restarts the Lisa
+that way, its hardware resetting a halted processor.
 
 A memory that does not implement `Bus` is accessed as before, with nothing
 added to the time of an access.

@@ -376,3 +376,68 @@ func TestTheFramesGoToTheSupervisorDataSpace(t *testing.T) {
 		}
 	}
 }
+
+/*
+The processor fetches the first word of the handler as part of the exception
+processing. A vector with an odd address fails there with an address error: a
+double bus fault while taking a bus or an address error, which is how the Lisa
+Office System restarts the machine.
+*/
+func TestOddVectorOfAnAddressErrorHalts(t *testing.T) {
+	s, m := buildBusCPU([]uint16{
+		0x31c0, 0x2001, // MOVE.W D0,($2001).W
+	})
+	setLong(m, vectorAddressError*4, 0xffffffff)
+
+	cycles := s.GetCycles()
+	s.ExecuteInstruction()
+	if !s.IsHalted() {
+		t.Fatalf("The processor should be halted, the PC is $%06x", s.reg.getPC())
+	}
+	if s.GetCycles() <= cycles {
+		t.Error("The time should go on")
+	}
+}
+
+// Taking any other exception, the address error is taken instead, marked as not
+// happening on an instruction. With or without a Bus.
+func TestOddVectorOfATrapIsAnAddressError(t *testing.T) {
+	onBus, mOnBus := buildBusCPU([]uint16{
+		0x4e40, // TRAP #0
+	})
+	plain, mPlain := buildTestCPU([]uint16{
+		0x4e40, // TRAP #0
+	})
+	setLong(mPlain, vectorAddressError*4, handlerAddressError)
+
+	for _, c := range []struct {
+		s *State
+		m Memory
+	}{{onBus, mOnBus}, {plain, mPlain}} {
+		setLong(c.m, vectorTrap*4, 0x3001)
+		c.s.ExecuteInstruction()
+
+		if c.s.IsHalted() {
+			t.Fatal("The processor should not halt")
+		}
+		if c.s.reg.getPC() != handlerAddressError {
+			t.Errorf("The PC is $%06x, it should be on the handler of the address error", c.s.reg.getPC())
+		}
+		frame := readGroupZeroFrame(c.m, c.s.reg.getSP())
+		if frame.status&statusNotInstruction == 0 {
+			t.Errorf("The status word is $%04x, it should have the I/N bit set", frame.status)
+		}
+		if frame.address != 0x3001 || FunctionCode(frame.status&7) != FunctionCodeSupervisorProgram {
+			t.Errorf("The frame is %+v, it should report the fetch from $3001", frame)
+		}
+	}
+}
+
+func TestOddResetVectorHalts(t *testing.T) {
+	s, m := buildBusCPU(nil)
+	setLong(m, vectorResetPC*4, 0x1001)
+	s.Reset()
+	if !s.IsHalted() {
+		t.Errorf("The processor should be halted, the PC is $%06x", s.reg.getPC())
+	}
+}

@@ -34,6 +34,12 @@ type exceptionSignal struct {
 	address uint32 // The address that failed on the address and bus errors
 	write   bool
 	ir      uint16
+	fc      FunctionCode // The function code of the access that failed
+	pc      uint32       // The program counter a group 0 frame stacks
+
+	// True when the access failed while the processor was stacking the
+	// frame of another exception rather than executing an instruction
+	notInstruction bool
 
 	// True when the instruction had already done its work and it was the
 	// prefetch from a bad jump target that failed
@@ -47,41 +53,68 @@ func (s *State) raiseException(vector int) {
 // raiseAddressError aborts the instruction that tried to access a word or a
 // long on an odd address
 func (s *State) raiseAddressError(address uint32, write bool) {
+	panic(s.groupZeroSignal(vectorAddressError, address, write))
+}
+
+// raiseJumpError is the error of the prefetch from the target of a jump: an
+// address error for an odd target, a bus error for one the Bus refused. The
+// frame stacks faultPC, see jump.
+func (s *State) raiseJumpError(address uint32, faultPC uint32, bus bool, completed bool) {
+	vector := vectorAddressError
+	if bus {
+		vector = vectorBusError
+	}
+	s.program = true
 	panic(exceptionSignal{
-		vector:  vectorAddressError,
-		address: address,
-		write:   write,
-		ir:      s.ir,
+		vector:           vector,
+		address:          address,
+		ir:               s.ir,
+		fc:               s.functionCode(),
+		pc:               faultPC,
+		afterInstruction: completed,
 	})
 }
 
-// raiseJumpError is the address error of a prefetch from an odd target, that
-// happens once the instruction has already been executed
-func (s *State) raiseJumpError(address uint32) {
-	panic(exceptionSignal{
-		vector:           vectorAddressError,
-		address:          address,
-		ir:               s.ir,
-		afterInstruction: true,
-	})
+// raiseBusError aborts the instruction whose access the Bus refused
+func (s *State) raiseBusError(address uint32, write bool) {
+	panic(s.groupZeroSignal(vectorBusError, address, write))
+}
+
+// groupZeroSignal is a bus or an address error on an access of the current
+// instruction
+func (s *State) groupZeroSignal(vector int, address uint32, write bool) exceptionSignal {
+	return exceptionSignal{
+		vector:  vector,
+		address: address,
+		write:   write,
+		ir:      s.frameIR(),
+		fc:      s.functionCode(),
+		pc:      s.faultPC(),
+	}
+}
+
+// isGroup0 tells the exceptions that report a failed access, the ones whose
+// own failure is a double bus fault
+func (e exceptionSignal) isGroup0() bool {
+	return e.vector == vectorBusError || e.vector == vectorAddressError
 }
 
 // The bits of the status word pushed by the group 0 exceptions. The unused
 // ones keep the value they had on the instruction register.
 const (
 	statusRead             = 0x10 // Clear on the accesses that were writing
-	statusInstruction      = 0x08
+	statusNotInstruction   = 0x08 // Set when no instruction was being executed
 	functionCodeSupervisor = 0x04
+	functionCodeProgram    = 0x02
 	functionCodeData       = 0x01
 )
 
-// statusWord builds the first word of the group 0 exception frame. The
-// supervisor bit comes from the status register as it was before the
-// exception switched to supervisor mode.
-func statusWord(e exceptionSignal, sr uint16) uint32 {
-	status := uint32(e.ir)&0xffe0 | functionCodeData
-	if sr&flagS != 0 {
-		status |= functionCodeSupervisor
+// statusWord builds the first word of the group 0 exception frame, with the
+// function code of the access that failed
+func statusWord(e exceptionSignal) uint32 {
+	status := uint32(e.ir)&0xffe0 | uint32(e.fc)
+	if e.notInstruction {
+		status |= statusNotInstruction
 	}
 	if !e.write {
 		status |= statusRead
@@ -122,7 +155,7 @@ exception. The manual gives a single total for each one:
     so it is charged in full.
 */
 func (s *State) chargeExceptionCycles(e exceptionSignal) {
-	group0 := e.vector == vectorBusError || e.vector == vectorAddressError
+	group0 := e.isGroup0()
 	switch {
 	case e.vector == vectorChk:
 		// The bound was read and compared before the trap was decided
@@ -143,19 +176,74 @@ func (s *State) chargeExceptionCycles(e exceptionSignal) {
 exceptionPC returns the program counter to save on the frame. The exceptions
 that report a fault stack the instruction that caused it, so that the handler
 can look at it. The ones requested by an instruction, the traps, stack the
-next instruction instead.
+next instruction instead. The bus and address errors stack how far the
+instruction had got, see faultPC.
 */
-func (s *State) exceptionPC(vector int) uint32 {
-	switch vector {
+func (s *State) exceptionPC(e exceptionSignal) uint32 {
+	switch e.vector {
 	case vectorIllegalInstruction, vectorPrivilegeViolation, vectorLineA, vectorLineF:
 		return s.instructionPC
+	case vectorBusError, vectorAddressError:
+		return e.pc
 	}
 	return s.reg.getPC()
+}
+
+/*
+takeException processes an exception, and what happens when stacking its frame
+or reading its vector fails with a bus error. While processing a bus or an
+address error, that is a double bus fault and the processor halts. While
+processing any other, the bus error is taken instead, marked as not happening
+on an instruction.
+
+Without a Bus nothing can fail there, and the exceptions are frequent enough,
+with the traps of the Macintosh, to skip watching for it.
+*/
+func (s *State) takeException(e exceptionSignal) {
+	if s.bus == nil {
+		s.processException(e)
+		return
+	}
+	s.takeExceptionOnBus(e)
+}
+
+func (s *State) takeExceptionOnBus(e exceptionSignal) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		f, ok := r.(exceptionSignal)
+		if !ok {
+			panic(r)
+		}
+		if e.isGroup0() {
+			s.halt()
+			return
+		}
+		f.notInstruction = true
+		s.cycles += uint64(exceptionCycles(f.vector))
+		s.takeExceptionOnBus(f)
+	}()
+	s.processException(e)
+}
+
+// halt stops the processor after a double bus fault. Only a reset gets it
+// going again.
+func (s *State) halt() {
+	if s.trace {
+		fmt.Printf("Double bus fault at PC $%06x, halted\n", s.reg.getPC())
+	}
+	s.halted = true
+	s.stopped = false
+	s.tracePending = false
+	s.program = false
 }
 
 // processException saves the state on the supervisor stack and jumps to the
 // handler on the vector table
 func (s *State) processException(e exceptionSignal) {
+	s.program = false
 	if s.trace {
 		fmt.Printf("Exception %d at PC $%06x\n", e.vector, s.reg.getPC())
 	}
@@ -168,11 +256,11 @@ func (s *State) processException(e exceptionSignal) {
 
 	sp := s.reg.getSP()
 	sp -= 4
-	s.pokeLongRaw(sp, s.exceptionPC(e.vector))
+	s.pokeLongRaw(sp, s.exceptionPC(e))
 	sp -= 2
 	s.pokeWordRaw(sp, uint32(sr))
 
-	if e.vector == vectorAddressError || e.vector == vectorBusError {
+	if e.isGroup0() {
 		// The group 0 exceptions push a bigger frame with enough information
 		// to identify the failed access
 		sp -= 2
@@ -180,7 +268,7 @@ func (s *State) processException(e exceptionSignal) {
 		sp -= 4
 		s.pokeLongRaw(sp, e.address)
 		sp -= 2
-		s.pokeWordRaw(sp, statusWord(e, sr))
+		s.pokeWordRaw(sp, statusWord(e))
 	}
 
 	s.reg.setSP(sp)
@@ -217,7 +305,7 @@ func (s *State) pendingInterrupt() uint8 {
 // the ones used by the Macintosh, are supported.
 func (s *State) processInterrupt(level uint8) {
 	s.stopped = false
-	s.processException(exceptionSignal{vector: vectorAutovector + int(level) - 1})
+	s.takeException(exceptionSignal{vector: vectorAutovector + int(level) - 1})
 	s.reg.setInterruptMask(level)
 	s.cycles += 44 // The exception processing and the interrupt acknowledge
 }

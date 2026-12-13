@@ -15,7 +15,6 @@ package iz68000
 
 	Know issues:
 		- The cycles of the instructions aborted by an address error (Note 1)
-		- Part of the frame pushed by the group 0 exceptions (Note 2)
 		- MOVE.L, ADDX.L, SUBX.L and CMPM.L aborted by an address error on
 		  their second operand (Note 3)
 		- The tests of STOP are skipped (Note 4)
@@ -27,9 +26,12 @@ package iz68000
 	mode. Only a fixed approximation is charged, so those cycle counts are not
 	compared. Everything else is.
 
-	Notes 2 and 3 are both the prefetch queue and the bus cycles of the real
-	processor showing through when an address error aborts an instruction. An
-	emulator with instruction level timing can't reproduce them.
+	Note 3 is the bus cycles of the real processor showing through when an
+	address error aborts an instruction, which an emulator with instruction
+	level timing can't reproduce. The rest of the frame of the group 0
+	exceptions is compared, the program counter, the instruction register
+	and the status word included: see faultPC for how far the prefetch has
+	got when an access fails.
 
 	Note 6: the trap of CHK takes 38 or 40 cycles, and the bit operations on a
 	data register two more for the high bit numbers. The condition that picks
@@ -42,6 +44,14 @@ package iz68000
 
 	Each test is dispatched using the opcode on the prefetch queue, the tests
 	of the instructions not implemented yet are skipped.
+
+	The memory of the tests implements Bus, so the function code of every
+	access is checked against the bus cycles of the test to the same address,
+	see checkFunctionCodes.
+
+	The tests end with the instruction: the ones that start with the T bit
+	set do not include the trace exception that follows. The trace is tested
+	in exceptions_test.go.
 */
 
 import (
@@ -55,8 +65,8 @@ import (
 
 var ProcessorTestsEnable = false
 var ProcessorTestsPath = "../m68000-tests/v1/"
-var ProcessorTestsCheckCycles = true       // Note 1
-var ProcessorTestsCheckExceptionPC = false // Note 2
+var ProcessorTestsCheckCycles = true // Note 1
+var ProcessorTestsCheckFunctionCodes = true
 
 /*
 The tests set the program counter with the m_au register of MAME, the address
@@ -83,11 +93,34 @@ type scenarioState struct {
 }
 
 type scenario struct {
-	name    string
-	initial scenarioState
-	final   scenarioState
-	cycles  int
+	name         string
+	initial      scenarioState
+	final        scenarioState
+	cycles       int
+	transactions []transaction
 }
+
+/*
+transaction is a bus cycle of the test. The idle ones are not kept. The read
+and write address errors, kinds 4 and 5, are cycles that the processor started
+but did not carry out: the address strobe is never asserted.
+*/
+type transaction struct {
+	kind    uint8
+	fc      uint8
+	address uint32
+	uds     bool
+	lds     bool
+}
+
+const (
+	transactionIdle         = 0
+	transactionWrite        = 1
+	transactionRead         = 2
+	transactionTAS          = 3
+	transactionReadAddrErr  = 4
+	transactionWriteAddrErr = 5
+)
 
 func TestHarteM68000(t *testing.T) {
 	if !ProcessorTestsEnable {
@@ -127,7 +160,7 @@ func testFile(t *testing.T, filename string) {
 		t.Fatal(err)
 	}
 
-	m := &sparseMemory{}
+	m := &recordingMemory{}
 	s := NewM68000(m)
 
 	run, skipped := 0, 0
@@ -141,13 +174,13 @@ func testFile(t *testing.T, filename string) {
 		run++
 		t.Run(sc.name, func(t *testing.T) {
 			m.reset()
-			testScenario(t, s, sc)
+			testScenario(t, s, m, sc)
 		})
 	}
 	t.Logf("%d scenarios run, %d skipped", run, skipped)
 }
 
-func testScenario(t *testing.T, s *State, sc *scenario) {
+func testScenario(t *testing.T, s *State, m *recordingMemory, sc *scenario) {
 	// Setup the CPU. The stack pointers are assigned without going through
 	// setSR() to avoid its swapping logic.
 	for i := 0; i < 8; i++ {
@@ -166,15 +199,22 @@ func testScenario(t *testing.T, s *State, sc *scenario) {
 	}
 	s.reg.setPC(sc.initial.pc - prefetchAhead)
 
+	// Nothing is left over from the scenario before: the tests end before
+	// the trace exception of the instructions that start with T set
+	s.tracePending = false
+	s.halted = false
+	s.stopped = false
+
 	// The prefetched words are written first, the RAM of the test wins if it
 	// also defines them
-	setWord(s.mem, s.reg.getPC(), uint16(sc.initial.prefetch[0]))
-	setWord(s.mem, s.reg.getPC()+2, uint16(sc.initial.prefetch[1]))
+	setWord(m, s.reg.getPC(), uint16(sc.initial.prefetch[0]))
+	setWord(m, s.reg.getPC()+2, uint16(sc.initial.prefetch[1]))
 	for _, e := range sc.initial.ram {
-		s.mem.Poke(e[0], uint8(e[1]))
+		m.Poke(e[0], uint8(e[1]))
 	}
 
 	// Execute the instruction
+	m.accesses = m.accesses[:0]
 	start := s.GetCycles()
 	s.ExecuteInstruction()
 
@@ -191,13 +231,14 @@ func testScenario(t *testing.T, s *State, sc *scenario) {
 	assertFlags(t, sc, s.reg.getSR(), uint16(sc.final.sr)&srMask)
 
 	for _, e := range sc.final.ram {
-		if isPrefetchDependent(s, e[0]) {
-			continue // Note 2
-		}
-		if value := uint32(s.mem.Peek(e[0])); value != e[1] {
+		if value := uint32(m.Peek(e[0])); value != e[1] {
 			t.Errorf("Memory at $%06x is $%02x and should be $%02x for %s",
 				e[0], value, e[1], sc)
 		}
+	}
+
+	if ProcessorTestsCheckFunctionCodes {
+		checkFunctionCodes(t, m, sc)
 	}
 
 	if ProcessorTestsCheckCycles && !s.lastExceptionAborted { // Note 1
@@ -209,32 +250,50 @@ func testScenario(t *testing.T, s *State, sc *scenario) {
 }
 
 /*
-isPrefetchDependent tells if an address belongs to the part of a group 0
-exception frame that an instruction level emulator can't reproduce.
-
-Three of the seven words of the frame depend on how far the prefetch had got
-when the access failed:
-
-  - The program counter, from 2 to 10 bytes past the start of the instruction
-    depending on the addressing mode and on the direction of the access.
-  - The instruction register, that on the failed writes already has the first
-    word of the next instruction.
-  - The status word, that keeps the unused bits of that same register.
-
-The address of the failed access, the status register and the function code
-bits of the status word are compared, they are well defined.
+checkFunctionCodes compares the function code of every access with the one of
+the bus cycles of the test to the same word. The accesses are not compared one
+to one: the emulator reads the words the processor had on its prefetch queue,
+and does not prefetch past the instruction as the processor does, so only the
+addresses both of them reached are checked.
 */
-func isPrefetchDependent(s *State, address uint32) bool {
-	if ProcessorTestsCheckExceptionPC {
-		return false
+func checkFunctionCodes(t *testing.T, m *recordingMemory, sc *scenario) {
+	type key struct {
+		address uint32
+		write   bool
 	}
-	if s.lastExceptionVector != vectorAddressError &&
-		s.lastExceptionVector != vectorBusError {
-		return false
+	seen := make(map[key][]uint8)
+	for _, tr := range sc.transactions {
+		address := tr.address & addressMask &^ 1
+		switch tr.kind {
+		case transactionRead:
+			seen[key{address, false}] = append(seen[key{address, false}], tr.fc)
+		case transactionWrite:
+			seen[key{address, true}] = append(seen[key{address, true}], tr.fc)
+		case transactionTAS:
+			seen[key{address, false}] = append(seen[key{address, false}], tr.fc)
+			seen[key{address, true}] = append(seen[key{address, true}], tr.fc)
+		}
 	}
 
-	offset := address - s.reg.getSP()
-	return offset < 2 || (offset >= 6 && offset < 8) || (offset >= 10 && offset < 14)
+	for _, a := range m.accesses {
+		fcs, found := seen[key{a.address &^ 1, a.write}]
+		if !found {
+			continue
+		}
+		matched := false
+		for _, fc := range fcs {
+			matched = matched || fc == uint8(a.fc)
+		}
+		if !matched {
+			kind := "Read"
+			if a.write {
+				kind = "Write"
+			}
+			t.Errorf("%s of $%06x with function code %d, the test has %v for %s",
+				kind, a.address, a.fc, fcs, sc)
+			return
+		}
+	}
 }
 
 // supervisorSP returns the supervisor stack pointer, wherever it is stored
@@ -340,7 +399,7 @@ func decodeScenarios(data []byte) ([]scenario, error) {
 		sc.name = r.name()
 		sc.initial = r.state()
 		sc.final = r.state()
-		sc.cycles = r.transactions()
+		sc.cycles, sc.transactions = r.transactions()
 		scenarios = append(scenarios, sc)
 	}
 	return scenarios, r.err
@@ -392,23 +451,30 @@ func (r *binReader) state() scenarioState {
 	return st
 }
 
-// transactions walks the bus activity, only the cycle count is used
-func (r *binReader) transactions() int {
+// transactions reads the bus activity: the total cycle count and the bus
+// cycles that are not idle
+func (r *binReader) transactions() (int, []transaction) {
 	r.block(magicTransaction)
 	cycles := int(r.u32())
 	count := r.u32()
 
+	var list []transaction
 	for i := uint32(0); i < count && r.err == nil; i++ {
 		kind := r.u8()
 		r.u32() // Cycles of this transaction
-		if kind != 0 {
-			// Function code, address bus, data bus, UDS and LDS
-			for j := 0; j < 5; j++ {
-				r.u32()
-			}
+		if kind == transactionIdle {
+			continue
 		}
+		var tr transaction
+		tr.kind = kind
+		tr.fc = uint8(r.u32())
+		tr.address = r.u32()
+		r.u32() // The data bus
+		tr.uds = r.u32() != 0
+		tr.lds = r.u32() != 0
+		list = append(list, tr)
 	}
-	return cycles
+	return cycles, list
 }
 
 /*
@@ -433,4 +499,30 @@ func (m *sparseMemory) PeekCode(address uint32) uint8 {
 
 func (m *sparseMemory) Poke(address uint32, value uint8) {
 	m.data[address&addressMask] = value
+}
+
+/*
+recordingMemory is a sparseMemory that implements Bus, to record the function
+code of every access
+*/
+type recordingMemory struct {
+	sparseMemory
+	accesses []busAccess
+}
+
+type busAccess struct {
+	fc      FunctionCode
+	address uint32
+	write   bool
+}
+
+func (m *recordingMemory) ReadBus(fc FunctionCode, address uint32) (uint8, bool) {
+	m.accesses = append(m.accesses, busAccess{fc, address, false})
+	return m.data[address], true
+}
+
+func (m *recordingMemory) WriteBus(fc FunctionCode, address uint32, value uint8) bool {
+	m.accesses = append(m.accesses, busAccess{fc, address, true})
+	m.data[address] = value
+	return true
 }

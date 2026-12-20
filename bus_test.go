@@ -43,8 +43,14 @@ const (
 // at $8000 and nothing refused yet
 func buildBusCPU(program []uint16) (*State, *mmuMemory) {
 	m := &mmuMemory{invalidFrom: 1, readOnlyFrom: 1} // Empty ranges
+	return startBusCPU(m, m, program), m
+}
+
+// startBusCPU puts the vectors and the program in m, and starts a cpu on mem:
+// m itself, or a memory that extends it
+func startBusCPU(mem Memory, m *mmuMemory, program []uint16) *State {
 	m.reset()
-	s := NewM68000(m)
+	s := NewM68000(mem)
 
 	setLong(m, vectorResetSSP*4, 0x8000)
 	setLong(m, vectorResetPC*4, 0x1000)
@@ -66,7 +72,7 @@ func buildBusCPU(program []uint16) (*State, *mmuMemory) {
 	}
 
 	s.Reset()
-	return s, m
+	return s
 }
 
 // groupZeroFrame is what a bus or an address error stacked

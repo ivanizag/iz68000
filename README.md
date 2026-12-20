@@ -90,6 +90,19 @@ that way, its hardware resetting a halted processor.
 A memory that does not implement `Bus` is accessed as before, with nothing
 added to the time of an access.
 
+A `Bus` can also implement `WordBus`, to take an aligned word in one call
+instead of two byte accesses: one translation of the address instead of two,
+for a board with a memory management unit. It is only an optimization. The
+processor asks it first, and a word it does not handle, answering false with
+nothing done, goes through `ReadBus` and `WriteBus` byte by byte as before:
+
+```go
+type WordBus interface {
+	ReadBusWord(fc FunctionCode, address uint32) (value uint16, handled bool)
+	WriteBusWord(fc FunctionCode, address uint32, value uint16) (handled bool)
+}
+```
+
 ## Test suite resuls
 
 Against the whole test suite, with the cycle counts checked, 311278 of 315000

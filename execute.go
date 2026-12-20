@@ -45,8 +45,9 @@ type State struct {
 	// memory is the Memory given, for the tools that look at it from
 	// outside, mem where the processor accesses it, and bus the Bus that
 	// memory implements, or nil: see busMemory
-	memory Memory
-	bus    Bus
+	memory  Memory
+	bus     Bus
+	wordBus WordBus
 
 	// program is set while the processor reads from the program space, see
 	// FunctionCode
@@ -63,6 +64,11 @@ type State struct {
 	// fault is how far the current instruction has got, for the frame of a
 	// bus or an address error
 	fault faultState
+
+	// raising is set as an exception is raised, so that the instructions
+	// that complete, nearly all of them, do not pay for a recover(): see
+	// recoverException
+	raising bool
 }
 
 type opcode struct {
@@ -85,6 +91,18 @@ instruction before, and then an interrupt. A halted processor does nothing.
 */
 func (s *State) ExecuteInstruction() {
 	if s.halted {
+		s.cycles += 4
+		return
+	}
+
+	if s.stopped && !s.tracePending && s.pendingInterrupt() == 0 {
+		// Still waiting after a STOP, as most of an idle machine's
+		// instructions are: what the path below does then, without the
+		// deferred recover that nothing here can need
+		s.lastIrqLevel = s.irqLevel
+		s.lastExceptionVector = 0
+		s.lastExceptionAborted = false
+		s.extraCycles = 0
 		s.cycles += 4
 		return
 	}
@@ -157,6 +175,12 @@ func (s *State) takeTrace() {
 // recoverException catches the instructions aborted by an exception. It is
 // deferred by ExecuteInstruction(), the only place where recover() can work.
 func (s *State) recoverException() {
+	if !s.raising {
+		// Nothing was raised: any other panic goes on its way, as it
+		// would after a recover() and a panic again
+		return
+	}
+	s.raising = false
 	r := recover()
 	if r == nil {
 		return
@@ -284,6 +308,11 @@ func (s *State) peekWord(address uint32) uint32 {
 	if address&1 != 0 {
 		s.raiseAddressError(address, false)
 	}
+	if s.wordBus != nil {
+		if value, ok := s.wordBus.ReadBusWord(s.functionCode(), address&addressMask); ok {
+			return uint32(value)
+		}
+	}
 	return s.peekByte(address)<<8 | s.peekByte(address+1)
 }
 
@@ -298,6 +327,9 @@ func (s *State) pokeByte(address uint32, value uint32) {
 func (s *State) pokeWord(address uint32, value uint32) {
 	if address&1 != 0 {
 		s.raiseAddressError(address, true)
+	}
+	if s.wordBus != nil && s.wordBus.WriteBusWord(s.functionCode(), address&addressMask, uint16(value)) {
+		return
 	}
 	s.pokeByte(address, value>>8)
 	s.pokeByte(address+1, value)
@@ -636,8 +668,10 @@ func (s *State) SetMemory(mem Memory) {
 	s.memory = mem
 	s.mem = mem
 	s.bus, _ = mem.(Bus)
+	s.wordBus = nil
 	if s.bus != nil {
 		s.mem = &busMemory{s, s.bus}
+		s.wordBus, _ = mem.(WordBus)
 	}
 }
 

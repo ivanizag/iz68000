@@ -91,6 +91,19 @@ type ResetLine interface {
 	ResetDevices()
 }
 
+/*
+WordBus can be implemented by a Bus to take a word access in one call, when
+the access is a plain one: memory, where the two bytes would be read or written
+in turn with no other effect. It is only an optimization: the processor asks
+for an aligned word with it first, and handled false, with nothing done, makes
+it access the two bytes through the Bus as always. A word that can fail, or
+reaches a device, is left to the byte accesses.
+*/
+type WordBus interface {
+	ReadBusWord(fc FunctionCode, address uint32) (value uint16, handled bool)
+	WriteBusWord(fc FunctionCode, address uint32, value uint16) (handled bool)
+}
+
 func getWord(m Memory, address uint32) uint16 {
 	return uint16(m.Peek(address))<<8 | uint16(m.Peek(address+1))
 }

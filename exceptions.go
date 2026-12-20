@@ -47,12 +47,14 @@ type exceptionSignal struct {
 }
 
 func (s *State) raiseException(vector int) {
+	s.raising = true
 	panic(exceptionSignal{vector: vector})
 }
 
 // raiseAddressError aborts the instruction that tried to access a word or a
 // long on an odd address
 func (s *State) raiseAddressError(address uint32, write bool) {
+	s.raising = true
 	panic(s.groupZeroSignal(vectorAddressError, address, write))
 }
 
@@ -65,6 +67,7 @@ func (s *State) raiseJumpError(address uint32, faultPC uint32, bus bool, complet
 		vector = vectorBusError
 	}
 	s.program = true
+	s.raising = true
 	panic(exceptionSignal{
 		vector:           vector,
 		address:          address,
@@ -77,6 +80,7 @@ func (s *State) raiseJumpError(address uint32, faultPC uint32, bus bool, complet
 
 // raiseBusError aborts the instruction whose access the Bus refused
 func (s *State) raiseBusError(address uint32, write bool) {
+	s.raising = true
 	panic(s.groupZeroSignal(vectorBusError, address, write))
 }
 
